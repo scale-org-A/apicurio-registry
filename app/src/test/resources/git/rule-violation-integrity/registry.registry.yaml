@@ -1,0 +1,6 @@
+$type: registry-v1
+registryId: test
+globalRules:
+  - ruleType: INTEGRITY
+    config: REFS_EXIST
+properties: []

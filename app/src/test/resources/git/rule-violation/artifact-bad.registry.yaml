@@ -1,0 +1,9 @@
+$type: artifact-v1
+registryIds: [test]
+groupId: testgroup
+artifactId: bad-schema
+artifactType: AVRO
+versions:
+  - version: "1"
+    state: ENABLED
+    content: ./content/invalid.avsc

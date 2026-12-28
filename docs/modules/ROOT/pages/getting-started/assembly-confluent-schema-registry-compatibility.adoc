@@ -1,0 +1,590 @@
+include::{mod-loc}shared/all-attributes.adoc[]
+
+[id="confluent-schema-registry-compatibility_{context}"]
+= Confluent Schema Registry compatibility API
+
+:_mod-docs-content-type: ASSEMBLY
+
+[role="_abstract"]
+{registry} provides a compatibility API layer so that applications with Confluent Schema Registry clients can work with {registry}. Review the supported and unsupported features, behavioral differences, and migration considerations, and migrate schemas with the export utility.
+
+[id="ccompat-overview_{context}"]
+== Overview of the compatibility API
+
+:_mod-docs-content-type: CONCEPT
+
+[role="_abstract"]
+{registry} implements the Confluent Schema Registry REST API to provide drop-in compatibility for applications and tools designed for Confluent Schema Registry.
+
+.Supported API versions
+[%header,cols="1,2,2"]
+|===
+|Version
+|Endpoint
+|Status
+
+|v7
+|`/apis/ccompat/v7`
+|Fully supported
+
+|v8
+|`/apis/ccompat/v8`
+|Fully supported
+|===
+
+Applications that use Confluent Schema Registry client libraries can use {registry} as a replacement by changing the schema registry URL to point to the appropriate {registry} ccompat endpoint.
+
+.Example configuration
+[source,properties]
+----
+# Confluent client configuration pointing to Apicurio Registry
+schema.registry.url=http://my-registry:8080/apis/ccompat/v7
+----
+
+[id="ccompat-supported-features_{context}"]
+== Supported features
+
+:_mod-docs-content-type: REFERENCE
+
+[role="_abstract"]
+{registry} fully supports the following Confluent Schema Registry features:
+
+.Fully supported API endpoints
+[%header,cols="2,3"]
+|===
+|Feature
+|Description
+
+|*Schemas API*
+|Full support for schema management including `GET /schemas`, `GET /schemas/ids/\{id}`, `GET /schemas/types`, `GET /schemas/ids/\{id}/subjects`, `GET /schemas/ids/\{id}/versions`, and `GET /schemas/ids/\{id}/schema`. Includes pagination with `offset` and `limit` parameters.
+
+|*Subjects API*
+|Complete create, retrieve, update, and delete operations for subjects including listing, registration, lookup by content (`POST /subjects/\{subject}`), lookup by version (`POST /subjects/\{subject}/versions/\{version}`), and deletion. Supports pagination with `offset`, `limit`, `deleted`, and `deletedOnly` parameters.
+
+|*Compatibility API*
+|Schema compatibility checking against specific versions or all versions. Supports `verbose` and `normalize` parameters. With `verbose=true`, an incompatible result includes a `messages` array that explains each violation. Otherwise the response contains only `is_compatible`. Defaults to `BACKWARD` compatibility when you do not configure an explicit rule, matching the Confluent behavior.
+
+|*Config API*
+|Global and subject-level compatibility configuration. Supports `GET`, `PUT`, and `DELETE` operations, including `defaultToGlobal` parameter for subject config. The `PUT` response includes `compatibility` and `normalize` fields.
+
+|*Mode API*
+|Global and subject-level mode management (`READWRITE`, `READONLY`, `READONLY_OVERRIDE`, `IMPORT`). Supports `force` parameter for mode changes. {registry} stores and returns the mode but does not currently enforce it: writes succeed in `READONLY` mode. To block writes, enable the storage read-only mode (`apicurio.storage.read-only.enabled`).
+
+|*Contexts API*
+|Returns the default context for Confluent client compatibility.
+|===
+
+.Supported schema types
+[%header,cols="1,2"]
+|===
+|Schema type
+|Support status
+
+|Apache Avro
+|Fully supported
+
+|JSON Schema
+|Fully supported
+
+|Google Protobuf
+|Fully supported
+|===
+
+.v8-specific features
+[%header,cols="2,3"]
+|===
+|Feature
+|Description
+
+|*X-Confluent-Accept-Unknown-Properties header*
+|When set to `true`, the API ignores unknown JSON properties in request bodies. This provides forward compatibility for clients that send newer API requests.
+
+|*Enhanced pagination*
+|Full pagination support on schemas and subjects endpoints.
+|===
+
+**Schema ID mapping**
+
+{registry} uses two internal ID types: `globalId` (unique per artifact version) and `contentId` (unique per content hash). Confluent Schema Registry uses a single incrementing schema ID.
+
+The `apicurio.ccompat.legacy-id-mode.enabled` configuration property controls the mapping between Confluent schema IDs and {registry} internal IDs:
+
+.Schema ID mode
+[%header,cols="1,1,3"]
+|===
+|Mode
+|Config value
+|Behavior
+
+|Content ID mode (default)
+|`false`
+|Confluent `id` maps to {registry} `contentId`. Registering the same schema content under different subjects returns the same ID, matching the Confluent behavior.
+
+|Legacy ID mode
+|`true`
+|Confluent `id` maps to {registry} `globalId`. Each version registration gets a unique ID regardless of content.
+|===
+
+For most use cases, use the default content ID mode, because it matches the Confluent behavior where identical schemas share the same ID across subjects.
+
+**Schema format parameter**
+
+The `format` query parameter selects how the following operations return a schema, in both `/apis/ccompat/v7` and `/apis/ccompat/v8`:
+
+* `GET /schemas/ids/\{id}`
+* `GET /schemas/ids/\{id}/schema`
+* `POST /subjects/\{subject}` (lookup by content)
+* `GET /subjects/\{subject}/versions/\{version}`
+* `GET /subjects/\{subject}/versions/\{version}/schema`
+
+.Supported format values
+[%header,cols="1,1,3"]
+|===
+|Value
+|Schema type
+|Effect
+
+|`resolved`
+|Avro
+|Inlines the referenced schemas. For a schema without references, the API returns the schema as re-serialized by the Avro parser.
+
+|`ignore_extensions`
+|Protobuf
+|Removes the extension declarations from the schema.
+
+|`serialized`
+|Protobuf
+|Returns the schema as a serialized Protobuf `FileDescriptor`.
+|===
+
+Any other value for an Avro or Protobuf schema returns HTTP `400`, and the error message lists the valid values. For JSON Schema, {registry} ignores the parameter.
+
+When `apicurio.rest.artifact.references.default-handling` is `DEREFERENCE` and the request has no `format` parameter, `GET /schemas/ids/\{id}` returns Avro schemas in the `resolved` format.
+
+**Configuration properties**
+
+.Confluent compatibility API configuration
+[%header,cols="2,1,3"]
+|===
+|Property
+|Default
+|Description
+
+|`apicurio.ccompat.legacy-id-mode.enabled`
+|`false`
+|Use `globalId` instead of `contentId` for Confluent schema IDs.
+
+|`apicurio.ccompat.use-canonical-hash`
+|`false`
+|Always use canonical hash for schema content comparison.
+
+|`apicurio.ccompat.max-subjects`
+|`1000`
+|Maximum number of subjects returned by the `/subjects` endpoint.
+
+|`apicurio.ccompat.group-concat.enabled`
+|`false`
+|Enable {registry} group support by concatenating group ID and artifact ID into the subject name.
+
+|`apicurio.ccompat.group-concat.separator`
+|`:`
+|Separator character used when you enable group concatenation.
+|===
+
+[id="ccompat-behavioral-differences_{context}"]
+== Behavioral differences from Confluent
+
+:_mod-docs-content-type: REFERENCE
+
+[role="_abstract"]
+Although the ccompat API provides broad compatibility, some behavioral differences exist when you migrate from Confluent Schema Registry.
+
+**Avro schema formatting**
+
+The ccompat API normalizes returned Avro schemas to compact single-line JSON, matching the Confluent behavior. This normalization has the following effects:
+
+* The API returns pretty-printed Avro schemas submitted during registration in compact form.
+* The API simplifies Avro primitive type wrappers (for example, `{"type": "string"}` becomes `"string"`).
+* Field ordering follows the Avro canonical form.
+
+This normalization applies only to ccompat API responses (`/apis/ccompat/*`). The native {registry} v3 API returns schemas in their original submitted format.
+
+**Default compatibility level**
+
+When you do not configure an explicit compatibility rule at the artifact, group, or global level, the ccompat compatibility check endpoint (`POST /compatibility/subjects/\{subject}/versions/\{version}`) defaults to `BACKWARD` compatibility. This matches the default behavior of Confluent Schema Registry.
+
+NOTE: This default only applies to the compatibility _check_ endpoint. Schema registration does not enforce this default unless you explicitly configure a compatibility rule by using `PUT /config` or `PUT /config/\{subject}`.
+
+**Compatibility check response**
+
+The `POST /compatibility/subjects/\{subject}/versions/\{version}` and `POST /compatibility/subjects/\{subject}/versions` endpoints return `is_compatible`. When you set `verbose=true` and the schema is incompatible, the response also includes `messages`. Each entry is one rule violation. When the violation has a context, the entry has the form `<description> at <context>`:
+
+[source,json]
+----
+{
+  "is_compatible": false,
+  "messages": [
+    "The 'maxLength' string-length limit was decreased. at /properties/name/maxLength"
+  ]
+}
+----
+
+If {registry} cannot process the submitted schema, for example because it is not well formed or {registry} cannot resolve a reference, the endpoint returns HTTP status 422.
+
+**Config response format**
+
+The `PUT /config` and `PUT /config/\{subject}` endpoints return a response with the following fields:
+
+[source,json]
+----
+{
+  "compatibility": "BACKWARD",
+  "normalize": false
+}
+----
+
+The `GET /config` endpoint returns the following response:
+
+[source,json]
+----
+{
+  "compatibilityLevel": "BACKWARD"
+}
+----
+
+The field name differs between the update response (`compatibility`) and the get response (`compatibilityLevel`). This matches the Confluent API behavior.
+
+**Error responses**
+
+Error responses use Confluent-compatible error codes and message formats:
+
+.Error codes
+[%header,cols="1,2,1"]
+|===
+|Error code
+|Meaning
+|HTTP status
+
+|40401
+|Subject not found
+|404
+
+|40402
+|Version not found
+|404
+
+|40403
+|Schema not found
+|404
+
+|40408
+|Subject-level compatibility not configured
+|404
+
+|42201
+|Invalid schema
+|422
+
+|42203
+|Invalid compatibility level
+|422
+
+|42206
+|Schema has existing references
+|422
+|===
+
+**Sorted results**
+
+List endpoints (`GET /subjects`, `GET /schemas/ids/\{id}/subjects`, `GET /schemas/ids/\{id}/versions`) return results in sorted order (alphabetical for subjects, numerical for versions).
+
+[id="ccompat-unsupported-features_{context}"]
+== Unsupported features
+
+:_mod-docs-content-type: REFERENCE
+
+[role="_abstract"]
+{registry} does not support the following Confluent Schema Registry features. Applications that rely on these features must use alternative approaches.
+
+.Unsupported features
+[%header,cols="2,2,3"]
+|===
+|Feature
+|Behavior
+|Alternative
+
+|*Schema Linking / Exporters*
+|`GET /exporters` returns an empty list. All other exporter operations return an error.
+|Use {registry} native import/export functions or external replication tools.
+
+|*KEKs (Key Encryption Keys)*
+|Endpoints not present (404 error).
+|Implement encryption at the application layer or use external key management.
+
+|*DEKs (Data Encryption Keys)*
+|Endpoints not present (404 error).
+|Implement encryption at the application layer or use external key management.
+
+|*Cluster Metadata API*
+|Endpoints `/v1/metadata/id` and `/v1/metadata/config` not present.
+|Use {registry} system API for registry information.
+
+|*Data Contracts - Rules Enforcement*
+|The ccompat API accepts `metadata` and `ruleSet` fields in requests but does not enforce or store them. The API does not execute schema rules.
+|Use {registry} native xref:getting-started/assembly-data-contracts.adoc[Data Contracts] feature for contract metadata and rulesets. You do not need to enable this feature.
+|===
+
+**Schema Linking / Exporters**
+
+Confluent Schema Linking uses schema exporters to replicate schemas between Schema Registry clusters. This is an enterprise feature that requires cluster-to-cluster replication infrastructure.
+
+{registry} provides alternative approaches for schema replication:
+
+* *Import/Export API*: Use the {registry} admin API to export all registry content to a ZIP file and import it into another instance.
+* *Kafka-based storage*: Use Kafka storage to store schemas in a Kafka topic that you can replicate by using the native replication features of Kafka.
+* *GitOps workflows*: Store schemas in Git and use CI/CD pipelines to synchronize across environments.
+
+**Data Contracts**
+
+Confluent Data Contracts provide the following governance features:
+
+* *Metadata*: Key-value pairs attached to schemas (owner, email, tags)
+* *RuleSets*: Validation and transformation rules that use Common Expression Language (CEL) or JSONata
+
+{registry} accepts these fields in ccompat API requests for client compatibility but does not process or store them through the ccompat layer. Instead, {registry} provides its own native Data Contracts feature with more capabilities:
+
+* *Contract Metadata*: Standardized metadata (status, owner, domain, classification, stage) managed through the `contract/metadata` REST API
+* *Contract Rulesets*: Domain and migration rules at both artifact and version level, managed through the `contract/ruleset` REST API
+* *Content Rules*: Validity, compatibility, integrity, and governance rule configuration
+* *Groups*: Artifact organization by group for governance
+
+[role="_additional-resources"]
+.Additional resources
+* xref:getting-started/assembly-data-contracts.adoc[Data Contracts]
+
+[id="ccompat-migration-considerations_{context}"]
+== Migration considerations
+
+:_mod-docs-content-type: REFERENCE
+
+[role="_abstract"]
+When you migrate from Confluent Schema Registry to {registry}, consider the following areas:
+
+.Migration checklist
+[%header,cols="1,3"]
+|===
+|Area
+|Consideration
+
+|*Basic operations*
+|Schema registration, retrieval, and compatibility checks work identically. No changes required.
+
+|*Existing schemas*
+|Export subjects, schema versions, references, and compatibility levels from Confluent Schema Registry with the export utility, and then import the ZIP file into {registry}.
+
+|*Client configuration*
+|Update `schema.registry.url` to point to the {registry} ccompat endpoint.
+
+|*Schema types*
+|{registry} fully supports Avro, JSON Schema, and Protobuf.
+
+|*Schema IDs*
+|{registry} uses `contentId` by default (the same schema content produces the same ID across subjects). Set `apicurio.ccompat.legacy-id-mode.enabled=true` if your application depends on unique IDs per registration.
+
+|*Avro schema formatting*
+|Avro schemas are returned in compact JSON through ccompat endpoints. If your application compares schema strings directly, be aware of formatting differences.
+
+|*Default compatibility*
+|The compatibility check endpoint defaults to `BACKWARD` when you do not configure a rule, matching Confluent. Set an explicit global compatibility level by using `PUT /config` if you need a different default.
+
+|*Config response parsing*
+|The `PUT /config` response uses the field name `compatibility` (not `compatibilityLevel`). Update client code that parses this response.
+
+|*Authentication*
+|{registry} supports OpenID Connect (OIDC) authentication. Update client security configuration as needed.
+
+|*Exporters / Schema Linking*
+|Not supported. Use {registry} import/export API or Kafka topic replication.
+
+|*Data Contracts*
+|Metadata and rules from the ccompat API are not enforced. Use {registry} native Data Contracts feature for contract metadata and rulesets.
+
+|*Encryption (KEK/DEK)*
+|Not supported. Implement encryption at the application layer.
+|===
+
+.Example: Migrating a Kafka producer
+[source,java]
+----
+// Before: Confluent Schema Registry
+Properties props = new Properties();
+props.put("schema.registry.url", "http://confluent-registry:8081");
+
+// After: Apicurio Registry (using ccompat API)
+Properties props = new Properties();
+props.put("schema.registry.url", "http://apicurio-registry:8080/apis/ccompat/v7");
+----
+
+[role="_additional-resources"]
+.Additional resources
+* xref:migrating-schemas-using-confluent-export-utility_{context}[]
+* {registry-rest-api}
+* link:https://github.com/Apicurio/apicurio-registry/tree/main/examples/confluent-compatibility[Confluent compatibility example]: Confluent clients and tools against {registry}, with self-checks.
+* link:https://docs.confluent.io/platform/current/schema-registry/develop/api.html[Confluent Schema Registry API Reference]
+* link:https://docs.confluent.io/platform/current/schema-registry/fundamentals/data-contracts.html[Confluent Data Contracts Documentation]
+* link:https://docs.confluent.io/platform/current/schema-registry/schema-linking-cp.html[Confluent Schema Linking Documentation]
+
+[id="confluent-export-utility-data-mapping_{context}"]
+== Confluent Schema Registry export utility data mapping
+
+:_mod-docs-content-type: REFERENCE
+
+[role="_abstract"]
+The Confluent Schema Registry export utility reads a Confluent Schema Registry through its REST API and writes the data as a ZIP file in the {registry} import format. Review how the utility maps Confluent Schema Registry data to {registry} before you migrate.
+
+.Confluent Schema Registry data in the export file
+[%header,cols="1,2"]
+|===
+|Confluent Schema Registry data
+|{registry} equivalent
+
+|Subject
+|Artifact in the default group, with the subject name as the artifact ID. The artifact type is `AVRO`, `JSON`, or `PROTOBUF`, matching the Confluent schema type.
+
+|Schema version
+|Artifact version that keeps the Confluent version number, so clients can continue to request the same version numbers through the ccompat API.
+
+|Schema ID
+|Content ID. By default, the ccompat API returns content IDs as schema IDs, so existing clients can continue to resolve the schema IDs that are embedded in serialized messages.
+
+|Schema reference
+|Artifact reference to the referenced subject and version.
+
+|Subject compatibility level
+|`COMPATIBILITY` rule on the artifact, written only for subjects that set their own level.
+
+|Global compatibility level
+|Global `COMPATIBILITY` rule.
+|===
+
+The export file also contains a global `VALIDITY` rule set to `SYNTAX_ONLY`. After the import, {registry} applies this rule to every artifact in the target instance that does not define its own validity rule.
+
+The utility exports only active subjects and versions. It does not export soft-deleted subjects or versions, subject modes, registration timestamps, or the metadata, tags, and rulesets of Confluent Data Contracts.
+
+[id="migrating-schemas-using-confluent-export-utility_{context}"]
+== Migrating schemas from Confluent Schema Registry by using the export utility
+
+:_mod-docs-content-type: PROCEDURE
+
+[role="_abstract"]
+You can copy subjects, schema versions, references, and compatibility levels from Confluent Schema Registry into {registry} by using the Confluent Schema Registry export utility. The utility writes a ZIP file that you import through the {registry} admin API.
+
+The export utility is a command-line tool from the {registry} project. Each {registry} release publishes it to Maven Central.
+
+.Prerequisites
+* You have Java 17 or later on a machine that can reach the Confluent Schema Registry REST API and the {registry} API.
+* If the Confluent Schema Registry requires authentication, you have credentials for it.
+* You have administrator access to the target {registry} instance.
+* You have an empty target {registry} instance, or you plan to import with new identifiers.
+
+.Procedure
+. Download the `apicurio-registry-utils-exportConfluent` archive from Maven Central:
++
+[source,bash]
+----
+$ curl -LO https://repo1.maven.org/maven2/io/apicurio/apicurio-registry-utils-exportConfluent/VERSION/apicurio-registry-utils-exportConfluent-VERSION.tar.gz
+----
++
+Replace `VERSION` with the version of your {registry} instance, for example `3.3.3`. Use version 3.3.0 or later. Archives for earlier versions extract into a `quarkus-app` directory, so run the launcher from that directory instead.
++
+NOTE: To build the utility from source instead, run `./mvnw -Dfull -pl utils/exportConfluent -am -DskipTests package` in the {registry} source repository with JDK 21 or later. The build creates the launcher at `utils/exportConfluent/target/quarkus-app/quarkus-run.jar`.
+
+. Extract the archive into an empty directory:
++
+[source,bash]
+----
+$ mkdir confluent-export
+$ tar -xzf apicurio-registry-utils-exportConfluent-VERSION.tar.gz -C confluent-export
+$ cd confluent-export
+----
++
+The directory contains the `quarkus-run.jar` launcher with its `lib`, `app`, and `quarkus` directories.
+
+. Export the Confluent Schema Registry data:
++
+[source,bash]
+----
+$ java -jar quarkus-run.jar MY-CONFLUENT-URL --output confluent-schema-registry-export.zip
+----
++
+`MY-CONFLUENT-URL` is the URL of the Confluent Schema Registry REST API. For example: `\http://my-confluent:8081`. The URL must be the first argument. The utility prints `Export successfully done.` when it finishes. If the export fails, the utility exits with status `1` and leaves an incomplete ZIP file that you must not import.
++
+The following options are available:
++
+`--output` or `-o`:: The name of the ZIP file. The default is `confluent-schema-registry-export.zip` in the current directory.
+`--insecure`:: Accepts any TLS certificate and host name when the URL uses HTTPS. Use this option only for testing, and do not combine it with `--client-props`, because the client properties restore the default Java trust store. For a certificate from a private certificate authority, pass a trust store as client properties instead: `schema.registry.ssl.truststore.location` and `schema.registry.ssl.truststore.password`.
+`--client-props`:: Passes Confluent client properties as `key=value` pairs, for example, to authenticate. Place this option last, because the utility reads every remaining argument as a property. The utility splits each argument at the first `=` and silently truncates a value that contains another `=`.
++
+IMPORTANT: The utility prints the parsed client properties, including any credentials, to the console.
++
+For example, to export from a Confluent Schema Registry that requires basic authentication:
++
+[source,bash]
+----
+$ java -jar quarkus-run.jar MY-CONFLUENT-URL --output confluent-schema-registry-export.zip \
+  --client-props basic.auth.credentials.source=USER_INFO basic.auth.user.info=MY-USER:MY-PASSWORD
+----
++
+For Confluent Cloud, use the Schema Registry API key as `MY-USER` and the API secret as `MY-PASSWORD`.
+
+. Import the ZIP file into the target {registry} instance:
++
+[source,bash]
+----
+$ curl -X POST "MY-REGISTRY-URL/apis/registry/v3/admin/import" \
+  -H "Content-Type: application/zip" -H "Authorization: Bearer $ACCESS_TOKEN" \
+  --data-binary @confluent-schema-registry-export.zip
+----
++
+`MY-REGISTRY-URL` is the URL of the target {registry} instance. For example: `\http://my-registry:8080`. Omit the `Authorization` header if authentication is disabled. You can also import the file by using the web console or the CLI. If the import fails with HTTP `400` because the file exceeds the ZIP import limits, raise `apicurio.import.zip.max-entry-count` on the target instance and retry. The default is `10000` entries.
++
+By default, the import requires an empty registry and keeps the content IDs and global IDs from the file, so the schema IDs that are embedded in existing Kafka messages stay valid. The file numbers global IDs from `1`, so they collide with data that the target registry already holds. To import into a registry that already contains data, add the `requireEmptyRegistry=false` query parameter and set the `X-Registry-Preserve-GlobalId` and `X-Registry-Preserve-ContentId` headers to `false`, so that {registry} assigns new identifiers:
++
+[source,bash]
+----
+$ curl -X POST "MY-REGISTRY-URL/apis/registry/v3/admin/import?requireEmptyRegistry=false" \
+  -H "Content-Type: application/zip" -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "X-Registry-Preserve-GlobalId: false" -H "X-Registry-Preserve-ContentId: false" \
+  --data-binary @confluent-schema-registry-export.zip
+----
++
+New content IDs change the schema IDs that the ccompat API returns. Consumers of messages that were produced before the migration can then no longer resolve the embedded Confluent schema IDs through {registry}. Import into an empty registry whenever those messages must remain readable.
+
+.Verification
+* List the migrated subjects through the ccompat API and compare the list with the output of `GET /subjects` on the Confluent Schema Registry. The endpoint returns at most `apicurio.ccompat.max-subjects` subjects, `1000` by default:
++
+[source,bash]
+----
+$ curl -H "Authorization: Bearer $ACCESS_TOKEN" MY-REGISTRY-URL/apis/ccompat/v7/subjects
+----
+* Retrieve a schema by its original Confluent schema ID:
++
+[source,bash]
+----
+$ curl -H "Authorization: Bearer $ACCESS_TOKEN" MY-REGISTRY-URL/apis/ccompat/v7/schemas/ids/1
+----
+* Check the {registry} server log for import warnings. The import skips an entity that it cannot store, such as a version with a duplicate global ID, and still returns HTTP `204`.
+
+.Next steps
+* Update the `schema.registry.url` property of your Kafka clients to the ccompat API endpoint. See xref:ccompat-migration-considerations_{context}[].
+
+[role="_additional-resources"]
+.Additional resources
+* xref:confluent-export-utility-data-mapping_{context}[]
+* {registry-rest-api}
+ifndef::service-registry-downstream[]
+* xref:getting-started/assembly-managing-registry-artifacts-api.adoc#exporting-importing-using-rest-api_{context}[Exporting and importing registry data using {registry} REST API commands]
+* xref:getting-started/assembly-managing-registry-artifacts-ui.adoc#exporting-importing-using-web-console_{context}[Exporting and importing data using the {registry} web console]
+* xref:getting-started/assembly-managing-registry-artifacts-cli.adoc#exporting-importing-registry-data-using-registry-cli_{context}[Exporting and importing data using the CLI]
+* link:https://github.com/Apicurio/apicurio-registry/tree/main/utils/exportConfluent[Confluent Schema Registry export utility source]
+endif::[]

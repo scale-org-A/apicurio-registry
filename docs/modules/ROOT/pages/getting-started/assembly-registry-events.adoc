@@ -1,0 +1,541 @@
+include::{mod-loc}shared/all-attributes.adoc[]
+
+[id="registry-events_{context}"]
+= {registry} change events and the outbox pattern
+
+:_mod-docs-content-type: ASSEMBLY
+
+[role="_abstract"]
+{registry} emits change events for artifact, version, group, rule, and contract operations.
+You can consume these events to audit changes and automate workflows in external systems.
+
+This chapter explains the event system architecture, available event types, and how to configure event delivery for your storage variant.
+
+
+[id="registry-events-overview_{context}"]
+== Overview of {registry} change events
+
+:_mod-docs-content-type: CONCEPT
+
+[role="_abstract"]
+{registry} generates structured change events as part of its normal operations. Every time the state of the registry changes, an event is emitted with details about what changed.
+
+How events are produced, and what is guaranteed, depends on the storage variant:
+
+* **SQL storage (PostgreSQL, MSSQL)**: Events follow the *outbox pattern*. Each event is written to an `outbox` database table in the same transaction as the change, and Debezium Change Data Capture (CDC) publishes it to Kafka. An event is published if, and only if, the change is committed, at least once, and in commit order. If Debezium or Kafka is unavailable, changes still succeed, and their events are published when Debezium catches up.
+* **KafkaSQL storage**: The registry replica that handled the request publishes each event to a dedicated Kafka topic, after the change is applied. This is not part of a transaction: if publishing fails, the change is kept and the event is lost. The topic has a single partition, so all events are in one order.
+* **GitOps and KubernetesOps storage**: No events are produced.
+
+Each event is a flat JSON object with the event `id`, its `eventType`, and the fields of the change. The key is the coordinates of the changed group, artifact, or version (for example `orders-order-placed-1`). Bulk deletion of a group's artifacts produces one `ARTIFACT_DELETED` event for each artifact. An import produces the events of the equivalent operations (groups, artifacts, versions, rules, and contract rulesets); imported comments, content, and branches produce no events. Events are not CloudEvents: the payload is published as is, with no CloudEvents envelope or `ce_` headers.
+
+When an artifact is created together with its first version, two events are produced: `ARTIFACT_CREATED` and `ARTIFACT_VERSION_CREATED`. On SQL storage, `ARTIFACT_VERSION_CREATED` currently comes first.
+
+Typical use cases for registry events include:
+
+Auditing and compliance:: Track every change to schemas and API definitions.
+CI/CD automation:: Trigger pipeline runs when a new artifact version is registered.
+Cache invalidation:: Notify downstream services when a schema changes.
+Event-driven architectures:: React to registry state changes in real time.
+
+NOTE: Event publishing is supported only with PostgreSQL and MSSQL when using SQL storage. With H2 and MySQL, no events are produced: MySQL has an `outbox` table, but the registry does not write to it. KafkaSQL supports events natively.
+
+Event delivery uses Kafka, with Debezium for SQL storage and direct publishing for KafkaSQL storage.
+{registry} does not currently provide an HTTP webhook subscription API or a webhook delivery service.
+
+
+[id="registry-event-types-reference_{context}"]
+== Event types reference
+
+:_mod-docs-content-type: REFERENCE
+
+[role="_abstract"]
+{registry} defines the following event types. Each event includes a JSON payload with details about the change.
+
+Artifact-level changes produce the following event types:
+
+.Artifact event types
+[cols="1,2",options="header"]
+|===
+|Event type
+|Description
+
+|`ARTIFACT_CREATED`
+|A new artifact was registered.
+
+|`ARTIFACT_DELETED`
+|An artifact and all its versions were deleted.
+
+|`ARTIFACT_METADATA_UPDATED`
+|An artifact's name, description, or owner was updated.
+|===
+
+Artifact version changes produce the following event types:
+
+.Artifact version event types
+[cols="1,2",options="header"]
+|===
+|Event type
+|Description
+
+|`ARTIFACT_VERSION_CREATED`
+|A new version of an artifact was created.
+
+|`ARTIFACT_VERSION_DELETED`
+|An artifact version was deleted.
+
+|`ARTIFACT_VERSION_METADATA_UPDATED`
+|A version's metadata (name, description, labels) was updated.
+
+|`ARTIFACT_VERSION_STATE_CHANGED`
+|A version's lifecycle state changed (for example, from `ENABLED` to `DEPRECATED`).
+|===
+
+Group changes produce the following event types:
+
+.Group event types
+[cols="1,2",options="header"]
+|===
+|Event type
+|Description
+
+|`GROUP_CREATED`
+|A new group was created.
+
+|`GROUP_DELETED`
+|A group was deleted.
+
+|`GROUP_METADATA_UPDATED`
+|A group's metadata was updated.
+|===
+
+Rule changes produce the following event types:
+
+.Rule event types
+[cols="1,2",options="header"]
+|===
+|Event type
+|Description
+
+|`GLOBAL_RULE_CONFIGURED`
+|A global compatibility or validity rule was created, updated, or deleted.
+
+|`GROUP_RULE_CONFIGURED`
+|A group-level rule was created, updated, or deleted.
+
+|`ARTIFACT_RULE_CONFIGURED`
+|An artifact-level rule was created, updated, or deleted.
+|===
+
+Contract operations produce the following event types:
+
+.Contract event types
+[cols="1,2",options="header"]
+|===
+|Event type
+|Description
+
+|`CONTRACT_RULESET_CONFIGURED`
+|A global, artifact, or version contract ruleset is set or deleted.
+
+|`CONTRACT_METADATA_UPDATED`
+|Contract metadata labels are updated.
+
+|`CONTRACT_STATUS_CHANGED`
+|The contract lifecycle status changes, for example, from `DRAFT` to `STABLE`.
+|===
+
+Contract events use the same delivery mechanism as the other change events for your storage variant.
+The internal `READY` startup signal is not a published change event.
+
+
+[id="registry-event-payload-structure_{context}"]
+== Event payload structure
+
+:_mod-docs-content-type: REFERENCE
+
+[role="_abstract"]
+Each {registry} change event has a JSON payload with an `id` and an `eventType`.
+Additional fields identify the affected resource and describe the change.
+
+Artifact events include the following identifying fields:
+
+[source,json]
+----
+{
+  "id": "<uuid>",
+  "eventType": "<EVENT_TYPE>",
+  "groupId": "<group-id>",
+  "artifactId": "<artifact-id>"
+}
+----
+
+Additional fields vary by event type:
+
+* *Group events* include `groupId` and omit `artifactId`.
+* *Global rule events* omit both `groupId` and `artifactId`.
+* *Artifact version events* include a `version` field.
+* *Artifact version state change events* include `oldState` and `newState` fields.
+* *Metadata update events* include `name`, `description`, and `owner` fields where applicable.
+* *Rule events* include `ruleType` and `rule` (the rule configuration) fields.
+
+For artifacts in the default group, the payload omits `groupId`.
+Optional metadata fields with no value are also omitted.
+
+.Example: ARTIFACT_VERSION_CREATED payload
+[source,json]
+----
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "eventType": "ARTIFACT_VERSION_CREATED",
+  "groupId": "com.example",
+  "artifactId": "my-schema",
+  "version": "1.2.0",
+  "name": "My Schema",
+  "description": "Updated with new fields"
+}
+----
+
+.Example: ARTIFACT_VERSION_STATE_CHANGED payload
+[source,json]
+----
+{
+  "id": "550e8400-e29b-41d4-a716-446655440001",
+  "eventType": "ARTIFACT_VERSION_STATE_CHANGED",
+  "groupId": "com.example",
+  "artifactId": "my-schema",
+  "version": "1.0.0",
+  "oldState": "ENABLED",
+  "newState": "DEPRECATED"
+}
+----
+
+Contract events have the following payload fields in addition to `id` and `eventType`:
+
+.Contract event payload fields
+[cols="1,2",options="header"]
+|===
+|Event type
+|Fields and behavior
+
+|`CONTRACT_RULESET_CONFIGURED`
+|`groupId`, `artifactId`, and `action`, which is `SET` or `DELETE`.
+Version rulesets also include `version`.
+Global rulesets use `__GLOBAL__` for both `groupId` and `artifactId` and omit `version`.
+The payload does not include the ruleset content.
+
+|`CONTRACT_METADATA_UPDATED`
+|`groupId` and `artifactId` identify the affected contract.
+The payload does not include the updated labels.
+
+|`CONTRACT_STATUS_CHANGED`
+|`groupId`, `artifactId`, `fromStatus`, and `toStatus`.
+If the contract had no previous status, `fromStatus` is an empty string.
+The payload does not include the transition effective date.
+|===
+
+.Example: Version contract ruleset update
+[source,json]
+----
+{
+  "id": "550e8400-e29b-41d4-a716-446655440002",
+  "eventType": "CONTRACT_RULESET_CONFIGURED",
+  "groupId": "com.example",
+  "artifactId": "orders",
+  "version": "1.0.0",
+  "action": "SET"
+}
+----
+
+.Example: Contract metadata update
+[source,json]
+----
+{
+  "id": "550e8400-e29b-41d4-a716-446655440003",
+  "eventType": "CONTRACT_METADATA_UPDATED",
+  "groupId": "com.example",
+  "artifactId": "orders"
+}
+----
+
+.Example: Contract status change
+[source,json]
+----
+{
+  "id": "550e8400-e29b-41d4-a716-446655440004",
+  "eventType": "CONTRACT_STATUS_CHANGED",
+  "groupId": "com.example",
+  "artifactId": "orders",
+  "fromStatus": "DRAFT",
+  "toStatus": "STABLE"
+}
+----
+
+
+[id="registry-events-architecture_{context}"]
+== Event system architecture
+
+:_mod-docs-content-type: CONCEPT
+
+[role="_abstract"]
+The event system uses CDI (Contexts and Dependency Injection) events internally to decouple the storage layer from event delivery. When a storage operation modifies state, it fires a CDI event.
+
+A storage-specific event processor observes the CDI event and routes it to the appropriate delivery mechanism. The following diagram shows the event flow from a storage operation to external consumers:
+
+----
+Storage operation (for example, createArtifact)
+       |
+       v
+  Fire CDI event
+  (SqlOutboxEvent or KafkaSqlOutboxEvent)
+       |
+       +---------------------------+
+       |                           |
+       v                           v
+  SQL storage                 KafkaSQL storage
+  SqlEventsProcessor          KafkaSqlEventsProcessor
+       |                           |
+       v                           v
+  Insert into outbox table    Publish to Kafka topic
+  (PostgreSQL / MSSQL)        (registry-events)
+       |                           |
+       v                           |
+  Debezium CDC connector           |
+       |                           |
+       +---------------------------+
+       |
+       v
+  External consumers
+  (Kafka topic: registry-events)
+----
+
+
+[id="registry-events-sql-outbox_{context}"]
+== SQL storage outbox pattern with Debezium
+
+:_mod-docs-content-type: CONCEPT
+
+[role="_abstract"]
+With SQL storage, {registry} writes change events to an outbox database table that Debezium reads using Change Data Capture (CDC).
+
+With SQL storage, events are written to an `outbox` database table as part of the same database transaction that performs the registry operation. This guarantees that events are only produced for changes that are actually committed.
+
+The outbox table uses an *insert-then-delete* pattern: the event row is inserted and then immediately deleted within the same transaction. Debezium CDC captures the insert before the deletion takes effect, ensuring the event is published to Kafka without the outbox table growing indefinitely.
+
+The outbox table schema:
+
+[source,sql]
+----
+CREATE TABLE outbox (
+    id            VARCHAR(128)  NOT NULL PRIMARY KEY,
+    aggregatetype VARCHAR(255)  NOT NULL,
+    aggregateid   VARCHAR(255)  NOT NULL,
+    type          VARCHAR(255)  NOT NULL,
+    payload       JSONB         NOT NULL
+);
+----
+
+
+[id="registry-events-kafkasql-publishing_{context}"]
+== KafkaSQL storage direct Kafka publishing
+
+:_mod-docs-content-type: CONCEPT
+
+[role="_abstract"]
+With KafkaSQL storage, {registry} publishes change events directly to a dedicated Kafka topic without using the outbox table.
+
+With KafkaSQL storage, events bypass the database entirely and are published directly to a dedicated Kafka topic. The events topic uses a single partition to guarantee total ordering of all events. The event's aggregate ID is used as the Kafka message key.
+
+
+[id="configuring-events-sql-debezium_{context}"]
+== Configuring events with SQL storage and Debezium
+
+:_mod-docs-content-type: PROCEDURE
+
+[role="_abstract"]
+When using SQL storage with PostgreSQL or MSSQL, you can use Debezium to capture events from the outbox table and publish them to Kafka.
+
+.Prerequisites
+
+* {registry} is deployed with SQL storage using PostgreSQL or MSSQL.
+* A Kafka cluster is available.
+* Debezium is deployed with the Kafka Connect framework.
+
+.Procedure
+
+. Enable logical replication on your PostgreSQL database. Set the following in `postgresql.conf`:
++
+[source]
+----
+wal_level = logical
+----
+
+. Create a Debezium PostgreSQL connector that monitors the outbox table. Use the following connector configuration as a starting point:
++
+[source,json]
+----
+{
+  "name": "registry-outbox-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "<database-host>",
+    "database.port": "5432",
+    "database.user": "<database-user>",
+    "database.password": "<database-password>",
+    "database.dbname": "<database-name>",
+    "topic.prefix": "registry",
+    "schema.include.list": "public",
+    "table.include.list": "public.outbox",
+    "transforms": "outbox",
+    "transforms.outbox.type": "io.debezium.transforms.outbox.EventRouter"
+  }
+}
+----
+
+. Deploy the connector to your Kafka Connect cluster:
++
+[source,bash]
+----
+curl -X POST http://<kafka-connect-host>:8083/connectors \
+  -H "Content-Type: application/json" \
+  -d @connector-config.json
+----
+
+. Verify that events are being published by consuming from the output topic:
++
+[source,bash]
+----
+kafka-console-consumer --bootstrap-server <kafka-host>:9092 \
+  --topic outbox.event.registry-events --from-beginning
+----
++
+The Debezium `EventRouter` transformation reads the outbox table columns and routes events to Kafka topics based on the `aggregatetype` column.
+
+
+[id="configuring-events-kafkasql_{context}"]
+== Configuring events with KafkaSQL storage
+
+:_mod-docs-content-type: PROCEDURE
+
+[role="_abstract"]
+When using KafkaSQL storage, events are published directly to a Kafka topic with no additional infrastructure required. The events topic is created automatically when {registry} starts.
+
+.Prerequisites
+
+* {registry} is deployed with KafkaSQL storage.
+
+.Procedure
+
+. Optionally configure the events topic name by setting the following environment variable:
++
+[source]
+----
+APICURIO_EVENTS_KAFKA_TOPIC=registry-events
+----
++
+The default topic name is `registry-events`.
+
+. Optionally configure topic properties such as replication factor:
++
+[source]
+----
+APICURIO_EVENTS_KAFKA_TOPIC_REPLICATION_FACTOR=3
+----
+
+. Consume events from the configured topic:
++
+[source,bash]
+----
+kafka-console-consumer --bootstrap-server <kafka-host>:9092 \
+  --topic registry-events --from-beginning
+----
++
+The events topic is configured with the following defaults:
++
+* *Partitions*: 1 (single partition for total ordering guarantee)
+* *Cleanup policy*: `delete`
+* *Retention*: Infinite (`-1`)
+
+
+[id="registry-events-config-reference_{context}"]
+== Configuration reference
+
+:_mod-docs-content-type: REFERENCE
+
+[role="_abstract"]
+You configure the {registry} event system with properties that set the Kafka events topic name and, for KafkaSQL storage only, the replication factor, cleanup policy, and retention time of that topic.
+
+.Event configuration properties
+[cols="2,1,2",options="header"]
+|===
+|Property
+|Default
+|Description
+
+|`apicurio.events.kafka.topic`
+|`registry-events`
+|Name of the Kafka topic used for publishing registry change events. Applies to both SQL (via Debezium) and KafkaSQL storage variants.
+
+|`apicurio.events.kafka.topic.replication.factor`
+|Inherited from journal topic
+|Replication factor for the events topic (KafkaSQL only). If not set, inherits from the main KafkaSQL journal topic configuration.
+
+|`apicurio.events.kafka.topic.cleanup.policy`
+|`delete`
+|Cleanup policy for the events topic (KafkaSQL only).
+
+|`apicurio.events.kafka.topic.retention.ms`
+|`-1` (infinite)
+|Retention time in milliseconds for the events topic (KafkaSQL only).
+|===
+
+The following table lists event support by storage variant:
+
+.Event support by storage variant
+[cols="1,1,1,1",options="header"]
+|===
+|Storage variant
+|Events supported
+|Delivery mechanism
+|Requirements
+
+|SQL (PostgreSQL)
+|Yes
+|Outbox table + Debezium CDC
+|Debezium connector, Kafka
+
+|SQL (MSSQL)
+|Yes
+|Outbox table + Debezium CDC
+|Debezium connector, Kafka
+
+|SQL (MySQL)
+|No
+|--
+|--
+
+|SQL (H2)
+|No
+|--
+|--
+
+|KafkaSQL
+|Yes
+|Direct Kafka publishing
+|None (built-in)
+
+|GitOps
+|No
+|--
+|--
+
+|KubernetesOps
+|No
+|--
+|--
+|===
+
+[role="_additional-resources"]
+.Additional resources
+* {registry-config-reference}
+* link:https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html[Debezium Outbox Event Router documentation]
+* link:https://github.com/Apicurio/apicurio-registry/tree/main/examples/registry-events[Registry events example]: consumes and checks the events of a sequence of changes, with PostgreSQL and Debezium, and with KafkaSQL.
